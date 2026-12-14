@@ -61,6 +61,13 @@ pub fn web_init() {
 /// Returns the default [`Platform`] for the current OS.
 pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     cfg_select! {
+        // An Android app's Activity owns the surface and run loop, so the app builds the
+        // platform itself (Forge Super's `gpui_android::android::host`). This arm only lets
+        // crates that depend on `gpui_platform` compile for Android.
+        target_os = "android" => {
+            let _ = headless;
+            panic!("start Android apps with gpui_android::android::host::start")
+        },
         target_os = "ios" => gpui_platform_ios::current_platform(headless),
         target_os = "macos" => Rc::new(gpui_platform_macos::MacPlatform::new(headless)),
         target_os = "windows" => Rc::new(
