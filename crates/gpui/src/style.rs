@@ -175,6 +175,38 @@ pub struct Style {
     /// Should the element be painted on screen?
     pub visibility: Visibility,
 
+    /// A multiplier applied to this element and all of its descendants.
+    ///
+    /// Every descendant's box-model lengths (size, inset, margin, padding,
+    /// border widths, gap, flex basis), its text size, corner radii, box
+    /// shadows, and images are laid out and rendered `scale` times larger.
+    ///
+    /// This is a *layout* scale, like the CSS `zoom` property, not a paint
+    /// transform. Consequences of that distinction:
+    ///
+    /// * The element's own box grows by `scale`. Give the element the size you
+    ///   want in unscaled units and it will occupy `scale` times that space.
+    /// * Layout is performed in the scaled space, so hitboxes, mouse
+    ///   coordinates, text shaping, and scroll offsets are all automatically
+    ///   correct. There is no second coordinate space to convert between.
+    /// * Factors accumulate down the tree, so `.scale(2.0)` nested inside a
+    ///   `.scale(3.0)` ancestor renders at 6x.
+    /// * Relative units are unaffected, because they resolve against boxes that
+    ///   are already scaled: `%`, `fr`, `auto`, and `aspect_ratio` pass through
+    ///   untouched.
+    ///
+    /// A factor of `1.0` (the default) is a no-op. This is independent of
+    /// [`Window::scale_factor`], which converts logical pixels to device pixels
+    /// for the display; the two are multiplied together when painting.
+    ///
+    /// Note that `scale` multiplies the lengths the element *declares*. An
+    /// element sized by `auto` is instead sized by its (already scaled) content,
+    /// so it grows only as far as that content does. If you need a specific
+    /// scaled size, declare the size in unscaled units: `.scale(2.0).w(px(100.))`
+    /// occupies 200px, whereas `.scale(2.0)` alone around an `auto`-width child
+    /// occupies whatever the child resolves to.
+    pub scale: f32,
+
     // Overflow properties
     /// How children overflowing their container should affect layout
     #[refineable]
@@ -631,6 +663,7 @@ impl Style {
         &self,
         bounds: Bounds<Pixels>,
         rem_size: Pixels,
+        element_scale: f32,
     ) -> Option<ContentMask<Pixels>> {
         match self.overflow {
             Point {
@@ -645,10 +678,13 @@ impl Style {
                     .border_color
                     .is_some_and(|color| !color.is_transparent())
                 {
-                    min.x += self.border_widths.left.to_pixels(rem_size);
-                    max.x -= self.border_widths.right.to_pixels(rem_size);
-                    min.y += self.border_widths.top.to_pixels(rem_size);
-                    max.y -= self.border_widths.bottom.to_pixels(rem_size);
+                    // `bounds` are already in scaled space, so the border widths
+                    // used to inset the clip region have to be scaled to match.
+                    min.x += Pixels(self.border_widths.left.to_pixels(rem_size).0 * element_scale);
+                    max.x -= Pixels(self.border_widths.right.to_pixels(rem_size).0 * element_scale);
+                    min.y += Pixels(self.border_widths.top.to_pixels(rem_size).0 * element_scale);
+                    max.y -=
+                        Pixels(self.border_widths.bottom.to_pixels(rem_size).0 * element_scale);
                 }
 
                 let bounds = match (
@@ -682,6 +718,7 @@ impl Default for Style {
         Style {
             display: Display::Block,
             visibility: Visibility::Visible,
+            scale: 1.0,
             overflow: Point {
                 x: Overflow::Visible,
                 y: Overflow::Visible,

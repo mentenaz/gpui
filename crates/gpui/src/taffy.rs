@@ -55,6 +55,7 @@ pub(crate) struct LeafMeasurement {
 #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
 fn replace_measure_in_place<K, F>(
     previous: &mut NodeContext,
+    element_scale: f32,
     mut key: K,
     reuse: fn(&mut K, &mut K) -> bool,
     measure: F,
@@ -76,13 +77,16 @@ where
     else {
         return Err((key, measure));
     };
-    let reused = reuse(&mut key, &mut previous.key);
+    // A measure laid out at another scale measures differently even with the same key,
+    // so the sizes Taffy cached from it do not apply.
+    let reused = reuse(&mut key, &mut previous.key) && previous.element_scale == element_scale;
     previous.key = key;
     previous.measure = measure;
+    previous.element_scale = element_scale;
     Ok(reused)
 }
 
-fn box_measure<K, F>(key: K, measure: F) -> NodeContext
+fn box_measure<K, F>(element_scale: f32, key: K, measure: F) -> NodeContext
 where
     K: 'static,
     F: FnMut(
@@ -95,7 +99,11 @@ where
         ) -> LeafMeasurement
         + 'static,
 {
-    let measure: Box<dyn Measure> = Box::new(KeyedMeasure { key, measure });
+    let measure: Box<dyn Measure> = Box::new(KeyedMeasure {
+        key,
+        measure,
+        element_scale,
+    });
     #[cfg(feature = "stacker")]
     let measure = StackSafe::new(measure);
     measure
@@ -105,6 +113,12 @@ where
 struct KeyedMeasure<K, F> {
     key: K,
     measure: F,
+    /// The accumulated [`Style::scale`] factor in effect when this node's layout was
+    /// requested. Measurement happens during `compute_layout`, outside of the element's own
+    /// scale scope, so it is replayed onto the window for the duration of the measure call.
+    /// Without it, measured content (text, images) would be measured and painted at
+    /// unscaled size inside a scaled subtree.
+    element_scale: f32,
 }
 
 impl<K, F> Measure for KeyedMeasure<K, F>
@@ -128,14 +142,17 @@ where
         window: &mut Window,
         cx: &mut App,
     ) -> LeafMeasurement {
-        (self.measure)(
-            &self.key,
-            known_dimensions,
-            available_space,
-            final_layout,
-            window,
-            cx,
-        )
+        let element_scale = self.element_scale;
+        window.with_element_scale(element_scale, |window| {
+            (self.measure)(
+                &self.key,
+                known_dimensions,
+                available_space,
+                final_layout,
+                window,
+                cx,
+            )
+        })
     }
 }
 
@@ -258,9 +275,17 @@ impl TaffyLayoutEngine {
         style: &Style,
         rem_size: Pixels,
         scale_factor: f32,
+        element_scale: f32,
         children: &[LayoutId],
     ) -> LayoutId {
-        let id = self.acquire_node(scope, style, rem_size, scale_factor, children);
+        let id = self.acquire_node(
+            scope,
+            style,
+            rem_size,
+            scale_factor,
+            element_scale,
+            children,
+        );
         if self.contexts.remove(node_key(id)).is_some() {
             self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
         }
@@ -274,6 +299,7 @@ impl TaffyLayoutEngine {
         style: &Style,
         rem_size: Pixels,
         scale_factor: f32,
+        element_scale: f32,
         key: K,
         reuse: fn(&mut K, &mut K) -> bool,
         measure: F,
@@ -290,21 +316,22 @@ impl TaffyLayoutEngine {
             ) -> LeafMeasurement
             + 'static,
     {
-        let id = self.acquire_node(scope, style, rem_size, scale_factor, &[]);
+        let id = self.acquire_node(scope, style, rem_size, scale_factor, element_scale, &[]);
         let key_id = node_key(id);
         // A measure that measures the same as the node's previous one keeps the sizes
         // Taffy cached from it; any other must invalidate them. Updating a same-type
         // context in place avoids allocating and freeing a Box on steady-state frames.
         let reused = if let Some(previous) = self.contexts.get_mut(key_id) {
-            match replace_measure_in_place(previous, key, reuse, measure) {
+            match replace_measure_in_place(previous, element_scale, key, reuse, measure) {
                 Ok(reused) => reused,
                 Err((key, measure)) => {
-                    *previous = box_measure(key, measure);
+                    *previous = box_measure(element_scale, key, measure);
                     false
                 }
             }
         } else {
-            self.contexts.insert(key_id, box_measure(key, measure));
+            self.contexts
+                .insert(key_id, box_measure(element_scale, key, measure));
             false
         };
         if !reused {
@@ -319,6 +346,7 @@ impl TaffyLayoutEngine {
         style: &Style,
         rem_size: Pixels,
         scale_factor: f32,
+        element_scale: f32,
         children: &[LayoutId],
     ) -> NodeId {
         // This is safe because LayoutId is repr(transparent) to taffy::tree::NodeId.
@@ -336,8 +364,12 @@ impl TaffyLayoutEngine {
                 node.frame, frame,
                 "layout node requested twice in one frame"
             );
-            if node.stretched || !node.style.matches(style, rem_size, scale_factor) {
-                node.style = LayoutStyle::new(style, rem_size, scale_factor);
+            if node.stretched
+                || !node
+                    .style
+                    .matches(style, rem_size, scale_factor, element_scale)
+            {
+                node.style = LayoutStyle::new(style, rem_size, scale_factor, element_scale);
                 node.stretched = false;
                 let taffy_style = node.style.to_taffy();
                 if taffy.style(id).expect(EXPECT_MESSAGE) != &taffy_style {
@@ -349,7 +381,7 @@ impl TaffyLayoutEngine {
             }
             id
         } else {
-            let style = LayoutStyle::new(style, rem_size, scale_factor);
+            let style = LayoutStyle::new(style, rem_size, scale_factor, element_scale);
             let taffy_style = style.to_taffy();
             let id = if let Some(id) = cache.free_nodes.pop() {
                 taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
@@ -791,10 +823,11 @@ fn border_widths_to_taffy(
     widths: &Edges<AbsoluteLength>,
     rem_size: Pixels,
     scale_factor: f32,
+    element_scale: f32,
 ) -> TaffyRect<taffy::style::LengthPercentage> {
     let snap = |w: &AbsoluteLength| {
         taffy::style::LengthPercentage::length(round_stroke_to_device_pixel(
-            w.to_pixels(rem_size).0,
+            w.to_pixels(rem_size).0 * element_scale,
             scale_factor,
         ))
     };
@@ -807,7 +840,7 @@ fn border_widths_to_taffy(
 }
 
 trait ToTaffy<Output> {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> Output;
+    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32, element_scale: f32) -> Output;
 }
 
 // Conversion reads the copied fields, not `Style`, so a field can't affect layout
@@ -820,21 +853,31 @@ macro_rules! layout_style {
         struct LayoutStyle {
             rem_size: Pixels,
             scale_factor: f32,
+            /// The accumulated `Style::scale` factor lengths are multiplied by.
+            element_scale: f32,
             $($field: $field_type,)*
         }
 
         impl LayoutStyle {
-            fn new(style: &Style, rem_size: Pixels, scale_factor: f32) -> Self {
+            fn new(style: &Style, rem_size: Pixels, scale_factor: f32, element_scale: f32) -> Self {
                 Self {
                     rem_size,
                     scale_factor,
+                    element_scale,
                     $($field: Clone::clone(&style.$field),)*
                 }
             }
 
-            fn matches(&self, style: &Style, rem_size: Pixels, scale_factor: f32) -> bool {
+            fn matches(
+                &self,
+                style: &Style,
+                rem_size: Pixels,
+                scale_factor: f32,
+                element_scale: f32,
+            ) -> bool {
                 self.rem_size == rem_size
                     && self.scale_factor == scale_factor
+                    && self.element_scale == element_scale
                     $(&& self.$field == style.$field)*
             }
         }
@@ -875,6 +918,7 @@ impl LayoutStyle {
 
         let rem_size = self.rem_size;
         let scale_factor = self.scale_factor;
+        let element_scale = self.element_scale;
 
         fn to_grid_line(
             placement: &Range<crate::GridPlacement>,
@@ -919,24 +963,37 @@ impl LayoutStyle {
         taffy::style::Style {
             display: self.display.into(),
             overflow: self.overflow.into(),
-            scrollbar_width: self.scrollbar_width.to_taffy(rem_size, scale_factor),
+            scrollbar_width: self
+                .scrollbar_width
+                .to_taffy(rem_size, scale_factor, element_scale),
             position: self.position.into(),
-            inset: self.inset.to_taffy(rem_size, scale_factor),
-            size: self.size.to_taffy(rem_size, scale_factor),
-            min_size: self.min_size.to_taffy(rem_size, scale_factor),
-            max_size: self.max_size.to_taffy(rem_size, scale_factor),
+            inset: self.inset.to_taffy(rem_size, scale_factor, element_scale),
+            size: self.size.to_taffy(rem_size, scale_factor, element_scale),
+            min_size: self
+                .min_size
+                .to_taffy(rem_size, scale_factor, element_scale),
+            max_size: self
+                .max_size
+                .to_taffy(rem_size, scale_factor, element_scale),
             aspect_ratio: self.aspect_ratio,
-            margin: self.margin.to_taffy(rem_size, scale_factor),
-            padding: self.padding.to_taffy(rem_size, scale_factor),
-            border: border_widths_to_taffy(&self.border_widths, rem_size, scale_factor),
+            margin: self.margin.to_taffy(rem_size, scale_factor, element_scale),
+            padding: self.padding.to_taffy(rem_size, scale_factor, element_scale),
+            border: border_widths_to_taffy(
+                &self.border_widths,
+                rem_size,
+                scale_factor,
+                element_scale,
+            ),
             align_items: self.align_items.map(Into::into).unwrap_or_default(),
             align_self: self.align_self.map(|x| x.into()),
             align_content: self.align_content.map(Into::into).unwrap_or_default(),
             justify_content: self.justify_content.map(Into::into).unwrap_or_default(),
-            gap: self.gap.to_taffy(rem_size, scale_factor),
+            gap: self.gap.to_taffy(rem_size, scale_factor, element_scale),
             flex_direction: self.flex_direction.into(),
             flex_wrap: self.flex_wrap.into(),
-            flex_basis: self.flex_basis.to_taffy(rem_size, scale_factor),
+            flex_basis: self
+                .flex_basis
+                .to_taffy(rem_size, scale_factor, element_scale),
             flex_grow: self.flex_grow,
             flex_shrink: self.flex_shrink,
             grid_template_rows: to_grid_repeat(&self.grid_rows),
@@ -957,8 +1014,8 @@ impl LayoutStyle {
 }
 
 impl ToTaffy<f32> for AbsoluteLength {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> f32 {
-        round_to_device_pixel(self.to_pixels(rem_size).0, scale_factor)
+    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32, element_scale: f32) -> f32 {
+        round_to_device_pixel(self.to_pixels(rem_size).0 * element_scale, scale_factor)
     }
 }
 
@@ -967,27 +1024,40 @@ impl ToTaffy<taffy::style::LengthPercentageAuto> for Length {
         &self,
         rem_size: Pixels,
         scale_factor: f32,
+        element_scale: f32,
     ) -> taffy::prelude::LengthPercentageAuto {
         match self {
-            Length::Definite(length) => length.to_taffy(rem_size, scale_factor),
+            Length::Definite(length) => length.to_taffy(rem_size, scale_factor, element_scale),
             Length::Auto => taffy::prelude::LengthPercentageAuto::auto(),
         }
     }
 }
 
 impl ToTaffy<taffy::style::Dimension> for Length {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::prelude::Dimension {
+    fn to_taffy(
+        &self,
+        rem_size: Pixels,
+        scale_factor: f32,
+        element_scale: f32,
+    ) -> taffy::prelude::Dimension {
         match self {
-            Length::Definite(length) => length.to_taffy(rem_size, scale_factor),
+            Length::Definite(length) => length.to_taffy(rem_size, scale_factor, element_scale),
             Length::Auto => taffy::prelude::Dimension::auto(),
         }
     }
 }
 
 impl ToTaffy<taffy::style::LengthPercentage> for DefiniteLength {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::LengthPercentage {
+    fn to_taffy(
+        &self,
+        rem_size: Pixels,
+        scale_factor: f32,
+        element_scale: f32,
+    ) -> taffy::style::LengthPercentage {
         match self {
-            DefiniteLength::Absolute(length) => length.to_taffy(rem_size, scale_factor),
+            DefiniteLength::Absolute(length) => {
+                length.to_taffy(rem_size, scale_factor, element_scale)
+            }
             DefiniteLength::Fraction(fraction) => {
                 taffy::style::LengthPercentage::percent(*fraction)
             }
@@ -996,9 +1066,16 @@ impl ToTaffy<taffy::style::LengthPercentage> for DefiniteLength {
 }
 
 impl ToTaffy<taffy::style::LengthPercentageAuto> for DefiniteLength {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::LengthPercentageAuto {
+    fn to_taffy(
+        &self,
+        rem_size: Pixels,
+        scale_factor: f32,
+        element_scale: f32,
+    ) -> taffy::style::LengthPercentageAuto {
         match self {
-            DefiniteLength::Absolute(length) => length.to_taffy(rem_size, scale_factor),
+            DefiniteLength::Absolute(length) => {
+                length.to_taffy(rem_size, scale_factor, element_scale)
+            }
             DefiniteLength::Fraction(fraction) => {
                 taffy::style::LengthPercentageAuto::percent(*fraction)
             }
@@ -1007,29 +1084,55 @@ impl ToTaffy<taffy::style::LengthPercentageAuto> for DefiniteLength {
 }
 
 impl ToTaffy<taffy::style::Dimension> for DefiniteLength {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::Dimension {
+    fn to_taffy(
+        &self,
+        rem_size: Pixels,
+        scale_factor: f32,
+        element_scale: f32,
+    ) -> taffy::style::Dimension {
         match self {
-            DefiniteLength::Absolute(length) => length.to_taffy(rem_size, scale_factor),
+            DefiniteLength::Absolute(length) => {
+                length.to_taffy(rem_size, scale_factor, element_scale)
+            }
             DefiniteLength::Fraction(fraction) => taffy::style::Dimension::percent(*fraction),
         }
     }
 }
 
 impl ToTaffy<taffy::style::LengthPercentage> for AbsoluteLength {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::LengthPercentage {
-        taffy::style::LengthPercentage::length(self.to_taffy(rem_size, scale_factor))
+    fn to_taffy(
+        &self,
+        rem_size: Pixels,
+        scale_factor: f32,
+        element_scale: f32,
+    ) -> taffy::style::LengthPercentage {
+        taffy::style::LengthPercentage::length(self.to_taffy(rem_size, scale_factor, element_scale))
     }
 }
 
 impl ToTaffy<taffy::style::LengthPercentageAuto> for AbsoluteLength {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::LengthPercentageAuto {
-        taffy::style::LengthPercentageAuto::length(self.to_taffy(rem_size, scale_factor))
+    fn to_taffy(
+        &self,
+        rem_size: Pixels,
+        scale_factor: f32,
+        element_scale: f32,
+    ) -> taffy::style::LengthPercentageAuto {
+        taffy::style::LengthPercentageAuto::length(self.to_taffy(
+            rem_size,
+            scale_factor,
+            element_scale,
+        ))
     }
 }
 
 impl ToTaffy<taffy::style::Dimension> for AbsoluteLength {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::Dimension {
-        taffy::style::Dimension::length(self.to_taffy(rem_size, scale_factor))
+    fn to_taffy(
+        &self,
+        rem_size: Pixels,
+        scale_factor: f32,
+        element_scale: f32,
+    ) -> taffy::style::Dimension {
+        taffy::style::Dimension::length(self.to_taffy(rem_size, scale_factor, element_scale))
     }
 }
 
@@ -1062,10 +1165,10 @@ impl<T, U> ToTaffy<TaffySize<U>> for Size<T>
 where
     T: ToTaffy<U> + Clone + Debug + Default + PartialEq,
 {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> TaffySize<U> {
+    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32, element_scale: f32) -> TaffySize<U> {
         TaffySize {
-            width: self.width.to_taffy(rem_size, scale_factor),
-            height: self.height.to_taffy(rem_size, scale_factor),
+            width: self.width.to_taffy(rem_size, scale_factor, element_scale),
+            height: self.height.to_taffy(rem_size, scale_factor, element_scale),
         }
     }
 }
@@ -1074,12 +1177,12 @@ impl<T, U> ToTaffy<TaffyRect<U>> for Edges<T>
 where
     T: ToTaffy<U> + Clone + Debug + Default + PartialEq,
 {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> TaffyRect<U> {
+    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32, element_scale: f32) -> TaffyRect<U> {
         TaffyRect {
-            top: self.top.to_taffy(rem_size, scale_factor),
-            right: self.right.to_taffy(rem_size, scale_factor),
-            bottom: self.bottom.to_taffy(rem_size, scale_factor),
-            left: self.left.to_taffy(rem_size, scale_factor),
+            top: self.top.to_taffy(rem_size, scale_factor, element_scale),
+            right: self.right.to_taffy(rem_size, scale_factor, element_scale),
+            bottom: self.bottom.to_taffy(rem_size, scale_factor, element_scale),
+            left: self.left.to_taffy(rem_size, scale_factor, element_scale),
         }
     }
 }
@@ -1927,7 +2030,7 @@ mod tests {
             bottom: Pixels(0.5).into(),
             left: Pixels(1.6).into(),
         };
-        let taffy_border = border_widths_to_taffy(&border_widths, Pixels(16.0), 1.0);
+        let taffy_border = border_widths_to_taffy(&border_widths, Pixels(16.0), 1.0, 1.0);
 
         assert_eq!(
             taffy_border.top,

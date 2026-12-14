@@ -221,6 +221,10 @@ impl Element for Div {
                 window,
                 cx,
                 |style, window, cx| {
+                    // The accumulated `Style::scale` factor is pushed by
+                    // `Interactivity::request_layout`, so children are laid out
+                    // in this element's scaled space and this element's own taffy
+                    // style is computed against the same factor.
                     window.with_text_style(style.text_style().cloned(), |window| {
                         child_layout_ids = self
                             .children

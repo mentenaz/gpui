@@ -1,6 +1,10 @@
 #[cfg(debug_assertions)]
 use crate::BorderStyle;
-use crate::{App, Bounds, Edges, Fill, Hsla, Pixels, Style, Window, color::BackgroundTag, quad};
+use std::borrow::Cow;
+
+use crate::{
+    App, Bounds, BoxShadow, Edges, Fill, Hsla, Pixels, Style, Window, color::BackgroundTag, quad,
+};
 
 /// Use this struct for interfacing with the 'debug_below' styling from your own elements.
 /// If a parent element has this style set on it, then this struct will be set as a global in
@@ -31,12 +35,34 @@ impl Style {
         }
 
         let rem_size = window.rem_size();
-        let corner_radii = self
-            .corner_radii
-            .to_pixels(rem_size)
-            .clamp_radii_for_quad_size(bounds.size);
+        let element_scale = window.element_scale();
 
-        window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
+        let mut corner_radii = self.corner_radii.to_pixels(rem_size);
+        if element_scale != 1.0 {
+            corner_radii *= element_scale;
+        }
+        let corner_radii = corner_radii.clamp_radii_for_quad_size(bounds.size);
+
+        // Corner radii, border widths, and shadows are resolved at paint time
+        // rather than by layout, so they have to be scaled by hand.
+        let box_shadows: Cow<[BoxShadow]> = if element_scale == 1.0 {
+            Cow::Borrowed(&self.box_shadow)
+        } else {
+            self.box_shadow
+                .iter()
+                .map(|shadow| BoxShadow {
+                    color: shadow.color,
+                    offset: shadow
+                        .offset
+                        .map(|component| Pixels(component.0 * element_scale)),
+                    blur_radius: Pixels(shadow.blur_radius.0 * element_scale),
+                    spread_radius: Pixels(shadow.spread_radius.0 * element_scale),
+                    inset: shadow.inset,
+                })
+                .collect()
+        };
+
+        window.paint_drop_shadows(bounds, corner_radii, &box_shadows);
 
         let background_color = self.background.as_ref().and_then(Fill::color);
         if background_color.is_some_and(|color| !color.is_transparent()) {
@@ -65,12 +91,15 @@ impl Style {
             ));
         }
 
-        window.paint_inset_shadows(bounds, corner_radii, &self.box_shadow);
+        window.paint_inset_shadows(bounds, corner_radii, &box_shadows);
 
         continuation(window, cx);
 
         if self.is_border_visible() {
-            let border_widths = self.border_widths.to_pixels(rem_size);
+            let mut border_widths = self.border_widths.to_pixels(rem_size);
+            if element_scale != 1.0 {
+                border_widths *= element_scale;
+            }
             let mut background = self.border_color.unwrap_or_default();
             background.a = 0.;
             window.paint_quad(quad(
