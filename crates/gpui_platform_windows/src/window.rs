@@ -625,9 +625,12 @@ impl WindowsWindow {
         if params.kind == WindowKind::PopUp {
             hide_dwm_border(hwnd, windows_build_number);
         }
-        // Both show the window in the state it was created in, while
-        // `SW_SHOWNOACTIVATE` would restore a maximized window.
-        let show = if params.show && !params.focus {
+        // `WS_MAXIMIZE` at creation is not enough: showing the hidden window with a plain
+        // `SW_SHOW` brings it up in its normal state, so a window restored as maximized
+        // opened un-maximized. Ask for the maximized show explicitly.
+        let show = if matches!(params.window_bounds, WindowBounds::Maximized(_)) {
+            SW_SHOWMAXIMIZED
+        } else if params.show && !params.focus {
             SW_SHOWNA
         } else {
             SW_SHOW
