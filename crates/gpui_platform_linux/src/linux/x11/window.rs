@@ -726,6 +726,30 @@ impl X11WindowState {
                 )?;
             }
 
+            // A window manager ignores a `_NET_WM_STATE` client message for a window that
+            // isn't mapped yet, so a window that opens maximized or fullscreen has to say so
+            // in the property itself. Appending keeps a dialog's modal state.
+            let initial_wm_state = match params.window_bounds {
+                WindowBounds::Maximized(_) => vec![
+                    atoms._NET_WM_STATE_MAXIMIZED_VERT,
+                    atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+                ],
+                WindowBounds::Fullscreen(_) => vec![atoms._NET_WM_STATE_FULLSCREEN],
+                WindowBounds::Windowed(_) => Vec::new(),
+            };
+            if !initial_wm_state.is_empty() {
+                check_reply(
+                    || "X11 ChangeProperty32 setting the initial window state failed.",
+                    xcb.change_property32(
+                        xproto::PropMode::APPEND,
+                        x_window,
+                        atoms._NET_WM_STATE,
+                        xproto::AtomEnum::ATOM,
+                        &initial_wm_state,
+                    ),
+                )?;
+            }
+
             check_reply(
                 || "X11 ChangeProperty32 setting protocols failed.",
                 xcb.change_property32(

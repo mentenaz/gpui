@@ -918,6 +918,23 @@ impl Drop for WaylandConnection {
 
 const WL_DATA_DEVICE_MANAGER_VERSION: u32 = 3;
 
+/// The keymap for the system's default layout (`XKB_DEFAULT_LAYOUT`, else US), compiled from
+/// the system's XKB files.
+fn default_keymap_state() -> Option<xkb::State> {
+    // Unlike `new_xkb_context`, this one needs the include paths to find those files.
+    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    if context.get_raw_ptr().is_null() {
+        log::error!("Failed to create an XKB context for the default keymap");
+        return None;
+    }
+    let keymap =
+        xkb::Keymap::new_from_names(&context, "", "", "", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS);
+    if keymap.is_none() {
+        log::error!("Failed to compile the default keymap, keyboard input will not work");
+    }
+    keymap.map(|keymap| xkb::State::new(&keymap))
+}
+
 /// Returns the path of the socket that `WAYLAND_DISPLAY` names, as libwayland resolves it.
 fn wayland_socket_path(environment: &GraphicalEnvironment) -> anyhow::Result<PathBuf> {
     let display = environment
@@ -2081,9 +2098,19 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     }
                 };
                 let keymap = keymap_from_fd(&xkb_context, fd, size as usize)
-                    .log_err()
-                    .expect("Failed to create keymap");
-                state.keymap_state = Some(xkb::State::new(&keymap));
+                    .log_err();
+                // An older libxkbcommon than the compositor's may not parse its keymap.
+                // Keep running with the previous keymap, or else the system's default one.
+                if let Some(keymap) = keymap {
+                    state.keymap_state = Some(xkb::State::new(&keymap));
+                } else if state.keymap_state.is_none() {
+                    log::error!(
+                        "Failed to parse the compositor's keymap, using the default keyboard layout"
+                    );
+                    state.keymap_state = default_keymap_state();
+                } else {
+                    log::error!("Failed to parse the new keymap, keeping the previous one");
+                }
                 state.compose_state = get_xkb_compose_state(&xkb_context);
                 drop(state);
 
@@ -2120,13 +2147,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             } => {
                 let focused_window = state.keyboard_focused_window.clone();
 
-                let keymap_state = state.keymap_state.as_mut().unwrap();
+                let Some(keymap_state) = state.keymap_state.as_mut() else {
+                    return;
+                };
                 let old_layout =
                     keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
                 keymap_state.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
-                state.modifiers = modifiers_from_xkb(keymap_state);
-                let keymap_state = state.keymap_state.as_mut().unwrap();
-                state.capslock = capslock_from_xkb(keymap_state);
+                let modifiers = modifiers_from_xkb(keymap_state);
+                let capslock = capslock_from_xkb(keymap_state);
+                state.modifiers = modifiers;
+                state.capslock = capslock;
 
                 let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                     modifiers: state.modifiers,
@@ -2168,7 +2198,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     return;
                 };
 
-                let keymap_state = state.keymap_state.as_ref().unwrap();
+                let Some(keymap_state) = state.keymap_state.as_ref() else {
+                    return;
+                };
                 let keycode = Keycode::from(key + MIN_KEYCODE);
                 let keysym = keymap_state.key_get_one_sym(keycode);
 
